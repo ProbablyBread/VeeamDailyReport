@@ -94,6 +94,7 @@ function New-BackupDetailObject ($Job, $Session) {
         EndDateTime     = $Session.EndTime
         JobId           = $Job.Id # Job GUID
         JobName         = $Job.Name # Job name
+        JobType         = $Job.JobType
         SuccessTasks    = 0
         FailedTasks     = 0
         ExpectedTasks   = (Get-VBRJobObject -Job $Job).Count # just naively count the number of objects to be backed up
@@ -114,15 +115,15 @@ function Get-BackupDetails ([DateTime]$TargetStartDate, [DateTime]$TargetEndDate
     foreach ($job in $jobs) {
         if ($job.IsScheduleEnabled -eq $true) {
             # get the latest session only within the specified backup window
-            $vmSessions = Get-VBRBackupSession | Where-Object { $_.CreationTime -ge $TargetStartDate -and $_.CreationTime -le $TargetEndDate -and $_.JobId -eq $job.Id }
-            $baremetalSessions = Get-VBRComputerBackupJobSession | Where-Object { $_.CreationTime -ge $TargetStartDate -and $_.CreationTime -le $TargetEndDate -and $_.JobId -eq $job.Id }
+            $hvSessions = Get-VBRBackupSession | Where-Object { $_.CreationTime -ge $TargetStartDate -and $_.CreationTime -le $TargetEndDate -and $_.JobId -eq $job.Id }
+            $agentSessions = Get-VBRComputerBackupJobSession | Where-Object { $_.CreationTime -ge $TargetStartDate -and $_.CreationTime -le $TargetEndDate -and $_.JobId -eq $job.Id }
 
-            if ($vmSessions.Length -gt 0) {
-                $latestSession = ($vmSessions | Sort-Object CreationTime -Descending)[0]
+            if ($hvSessions.Length -gt 0) {
+                $latestSession = ($hvSessions | Sort-Object CreationTime -Descending)[0]
                 $jobDetails += New-BackupDetailObject -Job $job -Session $latestSession
             }
-            elseif ($baremetalSessions.Length -gt 0) {
-                $latestSession = ($baremetalSessions | Sort-Object CreationTime -Descending)[0]
+            elseif ($agentSessions.Length -gt 0) {
+                $latestSession = ($agentSessions | Sort-Object CreationTime -Descending)[0]
                 $jobDetails += New-BackupDetailObject -Job $job -Session $latestSession
             }
         }
@@ -146,21 +147,40 @@ function Get-SessionMessages ($Tasks) {
     return $messages -join "`r`n"
 }
 
-function Get-SessionType ([String]$Type) {
-    switch ($Type) {
-        "Increment" {
-            return "Incremental"
-        }
-        # NOTE: this is an actual misspelling from Veeam, DO NOT CORRECT
-        "SynteticFull" {
-            return "SyntheticFull"
-        }
-        "Full" {
-            return "ActiveFull"
-        }
-        default {
-            return "Unknown"
-        }
+function Get-SessionTypeAgent ($Task) {
+    $log = $Task.Logger.GetLog().UpdatedRecords.Title -join ";" # use ; as a delimiter
+
+    # synthetics will always create an incremental prior
+    if ($log -match "Synthetic [fF]ull backup created successfully;?") {
+        return "SyntheticFull"
+    }
+    # active full backups may show up as either Full backup or Active Full backup
+    elseif ($log -match "(?:Active\s)?[fF]ull backup created;?") {
+        return "ActiveFull"
+    }
+    elseif ($log -match "Incremental backup created;?") {
+        return "Incremental"
+    }
+    # if nothing is found
+    else {
+        return "Unknown"
+    }
+}
+
+function Get-SessionTypeHv ($Session) {
+    $name = $Session.Name
+
+    if ($name -match "\(Synthetic\s?Full\)") {
+        return "SyntheticFull"
+    }
+    elseif ($name -match "\(Full\)") {
+        return "ActiveFull"
+    }
+    elseif ($name -match "\(Incremental\)") {
+        return "Incremental"
+    }
+    else {
+        return "Unknown"
     }
 }
 
@@ -169,23 +189,23 @@ function Parse-BackupDetails ($BackupDetails) {
         if ($backup.Session.Length -gt 0) {
             $tasks = Get-VBRTaskSession -Session $backup.Session.Id # get tasks for latest session
 
-            # get session type based on one task
-            if ($tasks[0].JobSess.SessionInfo.SessionAlgorithm -eq $null -or $tasks[0].JobSess.SessionInfo.SessionAlgorithm -eq "") {
-                # for Veeam 13
-                $backup.SessionType = Get-SessionType $tasks[0].Info.WorkDetails.TaskAlgorithm
+            if ($backup.JobType -eq "EpAgentBackup") {
+                $backup.SessionType = Get-SessionTypeAgent -Task $tasks[0]
+            }
+            elseif ($backup.JobType -eq "Backup") {
+                $backup.SessionType = Get-SessionTypeHv -Session $backup.Session
             }
             else {
-                # for Veeam 12
-                $backup.SessionType = Get-SessionType -Type $tasks[0].JobSess.SessionInfo.SessionAlgorithm
+                $backup.SessionType = "Unknown"
             }
 
             switch ($backup.Session.Result.ToString()) {
                 "Failed" {
-                    Write-Host "$($backup.JobName): FAILED" -BackgroundColor Red -ForegroundColor White
                     $backup.FailedTasks = ($tasks | Where-Object { $_.Status -eq "Failed" }).Length
                     $backup.SuccessTasks = $backup.ExpectedTasks - $backup.FailedTasks
                     $backup.SessionMessages = Get-SessionMessages $tasks
-                    
+                    Write-Host "[$($backup.SessionType)] $($backup.JobName): FAILED ($($backup.FailedTasks) of $($backup.ExpectedTasks) failed)" -BackgroundColor Red -ForegroundColor White
+                   
                     if ($PrintErrors -eq $true) {
                         Write-Host "$($backup.SessionMessages)"
                     }
@@ -193,9 +213,9 @@ function Parse-BackupDetails ($BackupDetails) {
                     break
                 }
                 "Warning" {
-                    Write-Host "$($backup.JobName): WARNING" -BackgroundColor Yellow -ForegroundColor Black
                     $backup.SuccessTasks = $backup.ExpectedTasks
                     $backup.SessionMessages = Get-SessionMessages $tasks
+                    Write-Host "[$($backup.SessionType)] $($backup.JobName): WARNING ($($backup.SuccessTasks) succeeded)" -BackgroundColor Yellow -ForegroundColor Black
 
                     if ($PrintErrors -eq $true) {
                         Write-Host "$($backup.SessionMessages)"
@@ -204,16 +224,17 @@ function Parse-BackupDetails ($BackupDetails) {
                     break
                 }
                 "Success" {
-                    Write-Host "$($backup.JobName): SUCCESS" -BackgroundColor Green -ForegroundColor Black
                     $backup.SuccessTasks = $backup.ExpectedTasks
+                    Write-Host "[$($backup.SessionType)] $($backup.JobName): SUCCESS ($($backup.SuccessTasks) succeeded)" -BackgroundColor Green -ForegroundColor Black
                     break
                 }
                 "None" {
-                    Write-Host "$($backup.JobName): IN PROGRESS (Started: $($backup.Session.CreationTime))" -BackgroundColor Yellow -ForegroundColor Black
+                    Write-Host "[IN PROGRESS] $($backup.JobName): IN PROGRESS (Started: $($backup.Session.CreationTime), Elapsed: $(((Get-Date) - $($backup.Session.CreationTime)).Hours) Hours)" -BackgroundColor Yellow -ForegroundColor Black
                     break
                 }
                 default {
                     Write-Error "Unhandled exception - you shouldn't be here. If you see this message, this script needs to be modified."
+                    Write-Error "Error: $($Error[0])"
                     exit(1)
                 }
             } 
@@ -312,7 +333,7 @@ catch [System.IO.FileNotFoundException] {
 }
 catch [System.InvalidOperationException] {
     Write-Host $Error[0]
-    Write-Host "If running on Veeam 13, rerun this script with pwsh.exe instead of powershell.exe." -BackgroundColor Red -ForegroundColor Black
+    Write-Host "Rerun this script with pwsh.exe instead of powershell.exe." -BackgroundColor Red -ForegroundColor Black
     exit(1)
 }
 catch {
