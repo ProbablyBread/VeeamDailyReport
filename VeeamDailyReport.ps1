@@ -104,19 +104,15 @@ function New-BackupDetailObject ($Job, $Session) {
     }
 }
 
-function Get-BackupDetails ([DateTime]$TargetStartDate, [DateTime]$TargetEndDate) {
+function Get-BackupDetails ($VBRJobs, $VBRHvSessions, $VBRAgentSessions, [DateTime]$TargetStartDate, [DateTime]$TargetEndDate) {
     $jobDetails = @() # array to hold the return value for this function
 
-    # collect VM and baremetal backup jobs
-    # ignore deprecation warning for baremetal jobs for now
-    $jobs = Get-VBRJob -WarningAction SilentlyContinue
-
     # loop through VM jobs and get all sessions in the target window
-    foreach ($job in $jobs) {
+    foreach ($job in $VBRJobs) {
         if ($job.IsScheduleEnabled -eq $true) {
             # get the latest session only within the specified backup window
-            $hvSessions = Get-VBRBackupSession | Where-Object { $_.CreationTime -ge $TargetStartDate -and $_.CreationTime -le $TargetEndDate -and $_.JobId -eq $job.Id }
-            $agentSessions = Get-VBRComputerBackupJobSession | Where-Object { $_.CreationTime -ge $TargetStartDate -and $_.CreationTime -le $TargetEndDate -and $_.JobId -eq $job.Id }
+            $hvSessions = $VBRHvSessions | Where-Object { $_.CreationTime -ge $TargetStartDate -and $_.CreationTime -le $TargetEndDate -and $_.JobId -eq $job.Id }
+            $agentSessions = $VBRAgentSessions | Where-Object { $_.CreationTime -ge $TargetStartDate -and $_.CreationTime -le $TargetEndDate -and $_.JobId -eq $job.Id }
 
             if ($hvSessions.Length -gt 0) {
                 $latestSession = ($hvSessions | Sort-Object CreationTime -Descending)[0]
@@ -307,6 +303,7 @@ function Write-BackupDetailsToFile ($BackupDetails, $Date, $Directory) {
 
         try {
             $BackupDetails | 
+            Sort-Object -Property JobName |
             Select-Object -Property @{Name = "StartDateTime"; Expression = { Get-Date $_.StartDateTime -Format "dd MMM yyyy HH:mm:ss" } }, 
             @{Name = "EndDateTime"; Expression = { Get-Date $_.EndDateTime -Format "dd MMM yyyy HH:mm:ss" } }, 
             JobId, JobName, ExpectedTasks, SuccessTasks, FailedTasks, SessionType, SessionMessages |
@@ -406,12 +403,16 @@ if ($dateDiff.TotalHours -le 0) {
     exit(1)
 }
 
+$VBRJobs = Get-VBRJobs -WarningAction SilentlyContinue
+$VBRHvSessions = Get-VBRBackupSession
+$VBRAgentSessions = Get-VBRComputerBackupJobSession
+
 # if it's within a 24 hour period
 if ($dateDiff.TotalHours -le 24) {
     # just use the params as is
     Write-Host "Processing backups between $($StartDate.ToString('dd MMM yyyy HH:mm:ss')) and $($EndDate.ToString('dd MMM yyyy HH:mm:ss'))..."
 
-    $Jobs = Get-BackupDetails -TargetStartDate $StartDate -TargetEndDate $EndDate
+    $Jobs = Get-BackupDetails -VBRJobs $VBRJobs -VBRHvSessions $VBRHvSessions -VBRAgentSessions $VBRAgentSessions -TargetStartDate $StartDate -TargetEndDate $EndDate
     $BackupDetails = Parse-BackupDetails -BackupDetails $Jobs
     Write-BackupDetailsToFile -BackupDetails $backupDetails -Date $StartDate -Directory $OutputDirectory
 }
@@ -438,7 +439,7 @@ else {
     while ($TargetStartDate -le $EndDate) {
         Write-Host "Processing backups between $($TargetStartDate.ToString('dd MMM yyyy HH:mm:ss')) and $($TargetEndDate.ToString('dd MMM yyyy HH:mm:ss'))..."
 
-        $Jobs = Get-BackupDetails -TargetStartDate $TargetStartDate -TargetEndDate $TargetEndDate
+        $Jobs = Get-BackupDetails -VBRJobs $VBRJobs -VBRHvSessions $VBRHvSessions -VBRAgentSessions $VBRAgentSessions -TargetStartDate $TargetStartDate -TargetEndDate $TargetEndDate
         $BackupDetails = Parse-BackupDetails -BackupDetails $Jobs
         Write-BackupDetailsToFile -BackupDetails $backupDetails -Date $TargetStartDate -Directory $OutputDirectory
 
